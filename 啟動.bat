@@ -6,7 +6,7 @@ cd /d "%~dp0"
 rem ---- Python to use. Default: .venv next to this file; otherwise system python. ----
 rem ---- If your venv is somewhere else, replace the next line with its full path, e.g. ----
 rem ---- set "PY=D:\詠聰離職交接程式\python\yt_video_reports\.venv\Scripts\python.exe" ----
-set "PY=%~dp0.venv\Scripts\python.exe"
+set "PY=%~dp0venv\Scripts\python.exe"
 if not exist "%PY%" set "PY=python"
 
 "%PY%" -c "import streamlit" >nul 2>&1

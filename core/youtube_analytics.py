@@ -12,7 +12,7 @@ import re
 import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import date, timedelta
-from pathlib import Path
+
 
 import pandas as pd
 from google.auth.transport.requests import AuthorizedSession, Request
@@ -20,9 +20,9 @@ from google.oauth2.credentials import Credentials
 from google_auth_oauthlib.flow import InstalledAppFlow
 from googleapiclient.discovery import build
 
-ROOT = Path(__file__).parent.parent
-CLIENT_SECRET = ROOT / "config" / "client_secret.json"   # 從 Google Cloud 下載
-TOKEN_FILE = ROOT / "config" / "yt_token.json"           # 首次授權後自動產生
+from core.config import CLIENT_SECRET_FILE, CONTENT_OWNER_NAME, OWN_CHANNELS_FILE, TOKEN_FILE
+
+CLIENT_SECRET = CLIENT_SECRET_FILE
 SCOPES = [
     "https://www.googleapis.com/auth/yt-analytics.readonly",
     "https://www.googleapis.com/auth/youtube.readonly",
@@ -30,8 +30,8 @@ SCOPES = [
 ]
 PARTNER_OWNERS_URL = "https://youtubepartner.googleapis.com/youtube/partner/v1/contentOwners"
 CHANNEL_ID_RE = re.compile(r"UC[\w-]{22}")
-CHANNEL_CACHE = ROOT / "config" / "yt_channels.json"   # 頻道清單快取
-ALL_CHANNELS = "★ 全部頻道（CtiTV Inc.）"   # 下拉選單的特殊選項：以內容擁有者身分一次下載所有頻道
+CHANNEL_CACHE = OWN_CHANNELS_FILE   # 頻道清單快取
+ALL_CHANNELS = f"★ 全部頻道（{CONTENT_OWNER_NAME}）"   # 下拉選單的特殊選項：以內容擁有者身分一次下載所有頻道
 
 # ---------- 多執行緒：googleapiclient 的 service 物件不是 thread-safe，每個執行緒各建一份 ----------
 _tls = threading.local()
@@ -179,7 +179,7 @@ def _lookup_channel(youtube, analytics, owners: list[str], name: str) -> dict:
             if not err:
                 return {"id": c["id"], "title": c["title"], "owner": oid}
             errors.append(f"{c['title']}（{c['id']}）：{err}")
-    raise ValueError(f"找到頻道「{name}」，但用內容管理員身分查詢失敗，可能不屬於 CtiTV Inc. 或帳號沒有該頻道權限。\n"
+    raise ValueError(f"找到頻道「{name}」，但用內容管理員身分查詢失敗，可能不屬於 {CONTENT_OWNER_NAME} 或帳號沒有該頻道權限。\n"
                      + "\n".join(errors[:3]))
 
 
@@ -229,14 +229,14 @@ def _owner_ctx(owner_id: str, channel_id: str, title: str) -> dict:
 
 
 def _all_channels_ctx(creds: Credentials, self_only: bool = True) -> dict:
-    """CtiTV Inc.（內容擁有者）整體查詢：不指定 channel，等同 YT Studio 選「CtiTV Inc.」＋ Breakdown「Content」。"""
+    """內容擁有者整體查詢：不指定 channel，等同 YT Studio 選內容擁有者（例如 CtiTV Inc.）＋ Breakdown「Content」。"""
     owners, err = _get_content_owner_ids(creds)
     if not owners:
         raise ValueError("這個帳號沒有內容擁有者（CMS）權限，無法下載全部頻道。" + (f"\n原因：{err}" if err else ""))
     cache = _load_cache()
     owner = max(owners, key=lambda o: sum(1 for c in cache if c.get("owner") == o))  # 多個擁有者時，選登錄頻道最多的
     ctx = {"mode": "內容擁有者（全部頻道）", "ids": f"contentOwner=={owner}", "filter": None, "video_filter": None,
-           "title": "CtiTV Inc.（全部頻道）", "channel_id": None, "all": True, "owner": owner}
+           "title": f"{CONTENT_OWNER_NAME}（全部頻道）", "channel_id": None, "all": True, "owner": owner}
     if self_only:   # 只算自家頻道上傳的影片；先試查一次，API 不接受就退回不篩選
         analytics = build("youtubeAnalytics", "v2", credentials=creds)
         end = date.today() - timedelta(days=3)
@@ -608,4 +608,4 @@ def build_dataset_context(ds: dict, max_rows: int | None = None, topic_summary: 
     shown = df if max_rows is None else df.head(max_rows)
     note = f"，僅列出前 {len(shown)} 列，其餘省略（上方加總涵蓋全部列）" if len(df) > len(shown) else "，已包含全部列"
     parts.append(f"【資料（CSV{note}）】\n" + localize(shown).to_csv(index=False))
-    return "\n\n".join(parts)
+    return "\n\n".join(parts)

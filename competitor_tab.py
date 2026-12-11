@@ -9,18 +9,64 @@ from datetime import date, timedelta
 import pandas as pd
 import streamlit as st
 
+from components.ai import chat_panel, model_picker, topic_panel
 from core import competitor_yt as cy
-from core.llm import ask_llm, explain_error, model_picker
-from core.yt_topics import auto_classify, classify_videos, summarize_topics, topic_top_videos_text
+from core.llm import ask_llm
+from core.yt_topics import topic_top_videos_text
 
 K = "cp_"   # session_state / widget key 前綴，避免和 YouTube 分析分頁的元件撞名
 LABELS = {"views": "觀看次數"}
+VIDEO_LABELS = {"title": "標題", "format": "格式", "published": "發布時間", "views": "觀看"}
+CACHE_TTL = 300   # 秒；排程腳本（competitor_snapshot.py）在背景更新資料庫時，最晚 5 分鐘後畫面就會看到
+
+
+# ---------------------------------------------------------------- 快取的資料庫讀取
+# Streamlit 每點一下就整頁重跑；這些查詢結果先存起來，資料庫有寫入時再呼叫 _refresh() 清掉。
+@st.cache_data(ttl=CACHE_TTL, show_spinner=False)
+def _pool_df() -> pd.DataFrame:
+    return cy.pool_df()
+
+
+def _pool_counts() -> dict:
+    d = _pool_df()
+    return d["狀態"].value_counts().to_dict() if not d.empty else {}
+
+
+@st.cache_data(ttl=CACHE_TTL, show_spinner=False)
+def _channel_meta(include_own: bool) -> pd.DataFrame:
+    return cy.channel_meta(include_own=include_own)
+
+
+@st.cache_data(ttl=CACHE_TTL, show_spinner=False)
+def _snapshot_dates(channel_ids: tuple | None = None) -> list[str]:
+    return cy.snapshot_dates(list(channel_ids) if channel_ids is not None else None)
+
+
+@st.cache_data(ttl=CACHE_TTL, show_spinner=False)
+def _estimate_quota(days_back: int, channel_ids: tuple) -> int | None:
+    return cy.estimate_quota(days_back, list(channel_ids))
+
+
+@st.cache_data(ttl=CACHE_TTL, show_spinner=False)
+def _channel_subs(channel_ids: tuple) -> pd.Series:
+    return cy.channel_subs(list(channel_ids))
+
+
+@st.cache_data(ttl=CACHE_TTL, show_spinner=False)
+def _own_tracked_count() -> int:
+    return cy.own_tracked_count()
+
+
+def _refresh() -> None:
+    """資料庫有寫入（匯入、解析、加入頻道、拍快照）後呼叫，讓畫面重新讀取最新資料。"""
+    for f in (_pool_df, _channel_meta, _snapshot_dates, _estimate_quota, _channel_subs, _own_tracked_count):
+        f.clear()
 
 
 # ---------------------------------------------------------------- 頻道清單
 def _pool_panel():
-    pool = cy.pool_df()
-    counts = cy.pool_counts()
+    pool = _pool_df()
+    counts = _pool_counts()
     pending = counts.get(cy.PENDING, 0)
     title = (f"📚 頻道清單與分類（競頻 {counts.get(cy.RESOLVED, 0) + counts.get(cy.CHECK, 0)} 個｜"
              f"自家 {counts.get(cy.OWN, 0)} 個｜待解析 {pending} 個）") if not pool.empty else "📚 頻道清單與分類（尚未匯入）"
@@ -31,6 +77,7 @@ def _pool_panel():
             if st.button("📥 匯入預設清單", type="primary", key=K + "seed_btn"):
                 try:
                     r = cy.load_pool_seed()
+                    _refresh()
                     st.success(f"已匯入 {r['added']} 個：自動比對為自家頻道 {r['own']} 個（不列入競頻），待解析 {r['pending']} 個。")
                     st.rerun()
                 except Exception as e:
@@ -70,17 +117,18 @@ def _pool_panel():
                         st.error(f"解析失敗：{cy.api_error(e)}")
                     finally:
                         bar.empty()
+                        _refresh()   # 就算中途出錯，已解析的部分也已寫入資料庫
             else:
                 st.success("清單裡的頻道都已確定。")
 
             own_n = counts.get(cy.OWN, 0)
             if own_n:
-                with cy._db() as con:
-                    tracked_own = con.execute("SELECT COUNT(*) FROM channels WHERE is_own=1 AND tracked=1").fetchone()[0]
+                tracked_own = _own_tracked_count()
                 want = st.checkbox(f"也追蹤清單中的我的頻道（{own_n} 個，用公開數據對照；會多花額度）",
                                    value=tracked_own > 0, key=K + "track_own")
                 if want != (tracked_own > 0):
                     cy.set_track_own(want)
+                    _refresh()
                     st.rerun()
 
             with st.expander("完整清單"):
@@ -96,7 +144,9 @@ def _pool_panel():
             else:
                 try:
                     with st.spinner("查詢頻道中…"):
-                        st.dataframe(cy.register_channels(lines), hide_index=True, use_container_width=True)
+                        added = cy.register_channels(lines)
+                    _refresh()
+                    st.dataframe(added, hide_index=True, use_container_width=True)
                 except Exception as e:
                     st.error(f"加入失敗：{cy.api_error(e)}")
 
@@ -129,17 +179,17 @@ def render_competitor_tab():
         return
 
     _pool_panel()
-    if cy.channel_meta(include_own=True).empty:
-        n = cy.pool_counts().get(cy.PENDING, 0)
+    if _channel_meta(True).empty:
+        n = _pool_counts().get(cy.PENDING, 0)
         st.info(f"還沒有可分析的競頻頻道（待解析 {n} 個）。請展開上方「📚 頻道清單與分類」，"
                 "按「🔎 搜尋待解析頻道」（每次約 40 個）或貼上頻道網址／@帳號，解析完成後這裡才會出現篩選條件。")
         return
 
     # ---------- 1. 條件（和「YouTube 分析」分頁一樣）----------
-    meta_all = cy.channel_meta(include_own=True)
+    meta_all = _channel_meta(True)
     has_own = bool(meta_all["is_own"].any())
     include_own = st.checkbox("同時顯示我的頻道（🏠，對照用）", value=False, key=K + "inc_own") if has_own else False
-    meta = cy.channel_meta(include_own=include_own)
+    meta = _channel_meta(include_own)
     if meta.empty:
         st.info("目前沒有追蹤中的競頻頻道。")
         return
@@ -159,8 +209,8 @@ def render_competitor_tab():
                                           "採用的快照離區間結束越久，會多含越多區間之後的觀看，數字偏高，僅供參考。"))
     compare = st.checkbox("與上一期比較（整月比上個月；其他區間比緊接在前、同樣長度的區間）", value=True, key=K + "cmp")
 
-    dates = cy.snapshot_dates()
-    est = cy.estimate_quota(lookback, ids)
+    dates = _snapshot_dates()
+    est = _estimate_quota(lookback, tuple(ids))
     st.caption(f"已累積 {len(dates)} 天快照（{dates[0] + ' ~ ' + dates[-1] if dates else '尚無'}）。"
                + (f"本次下載預估約 {est:,} units（免費每日 10,000，和其他分頁共用）。" if est is not None else
                   f"第一次下載會掃描 {len(ids)} 個頻道的影片清單，額度視發片量而定；一次做不完會停下來，請改選較小的分類、隔天再做。")
@@ -183,6 +233,7 @@ def render_competitor_tab():
                             d / t if t else 1.0, text=f"{lb} {d}/{t}" if t else lb))
                     finally:
                         bar.empty()
+                        _refresh()
                     if res.get("stopped"):
                         st.warning(res["stopped"] + "（這次沒有存新快照；以下用已存的快照分析。）")
                     else:
@@ -220,7 +271,7 @@ def render_competitor_tab():
 
     # ---------- 3. 資料摘要 ----------
     if info["mode"] == "無資料":
-        dts = cy.snapshot_dates(scope["channel_id"].tolist())   # 只看「目前選的頻道」有沒有快照
+        dts = _snapshot_dates(tuple(scope["channel_id"]))   # 只看「目前選的頻道」有沒有快照
         later = [d for d in dts if d > end.isoformat()]
         if not dts:
             st.warning("你選的這個範圍的頻道還沒有任何影片快照（別的頻道的快照不算）。可能是：① 在「往前追溯」天數內沒有發布影片，"
@@ -250,7 +301,7 @@ def render_competitor_tab():
         st.caption(n)
 
     rank = cy.channel_ranking(df, scope, prev_df, ds.get("ch_tot"), ds.get("prev_ch_tot"),
-                              cy.channel_subs(scope["channel_id"].tolist()))
+                              _channel_subs(tuple(scope["channel_id"])))
 
     # ---------- 3. 摘要與排名 ----------
     total = int(rank["月觀看"].sum())
@@ -319,96 +370,28 @@ def render_competitor_tab():
     st.markdown("### 🤖 選擇 AI")
     provider, model = model_picker(K)
     ask = lambda text, q: ask_llm(provider, model, text, q, system=cy.SYSTEM)
+    show_cn = lambda d: d.rename(columns=VIDEO_LABELS)
 
     # ---------- 5. 議題分析 ----------
-    with st.expander("🏷️ 議題分析（選用）：AI 找出主要議題並替影片貼標籤，各議題的數字由程式精確加總",
-                     expanded=bool(st.session_state.get(K + "topics"))):
-        st.caption(f"範圍：{label}。會用上方選的 AI：{provider}｜{model or '（尚未選模型）'}。"
-                   "影片很多時，只分類觀看數最高的前 N 支，以免呼叫次數太多。")
-        n_vid = int(st.number_input("分類觀看數前幾支影片", 50, 3000, min(300, max(50, len(df))), step=50, key=K + "topic_n"))
-        auto = st.radio("議題來源", ["AI 自動找出主要議題（推薦）", "我自己指定議題"], horizontal=True,
-                        key=K + "topic_mode").startswith("AI")
-        if auto:
-            c1, c2 = st.columns([1, 3])
-            max_topics = int(c1.number_input("最多幾個議題", 3, 20, 10, key=K + "max_topics"))
-            hint = c2.text_input("給 AI 的提示（選填）", key=K + "topic_hint", placeholder="例如：以新聞事件為主；人物與事件分開")
-        else:
-            topics_text = st.text_input("議題類別（用逗號分隔）", "政治, 社會, 財經, 國際, 娛樂, 生活健康, 體育, 其他",
-                                        key=K + "topics_text")
-        if st.button("開始分析議題", key=K + "topic_btn"):
-            bar = st.progress(0.0, text="AI 分析中…")
-            try:
-                cache = st.session_state.setdefault(K + "topic_cache", {})
-                prog = lambda d, t: bar.progress(d / t if t else 1.0, text=f"AI 分類中… {d}/{t}")
-                v = df.sort_values("views", ascending=False).head(n_vid).copy()
-                if auto:
-                    bar.progress(0.0, text="AI 正在找出主要議題…")
-                    v["topic"], used = auto_classify(v, ask, cache, "views", max_topics, hint, prog)
-                else:
-                    used = [x.strip() for x in re.split(r"[,，、]", topics_text) if x.strip()]
-                    v["topic"] = classify_videos(v, used, cache, progress=prog, llm=ask)
-                st.session_state[K + "topics"] = {
-                    "key": (label, start, end), "videos": v, "topics": used,
-                    "summary": summarize_topics(v, LABELS, "views", total)}
-            except Exception as e:
-                st.error(f"議題分析失敗：{explain_error(provider, e)}")
-            finally:
-                bar.empty()
-        tp = st.session_state.get(K + "topics")
-        if tp and tp["key"] == (label, start, end):
-            st.caption("本次使用的議題：" + "、".join(tp["topics"]) +
-                       f"（涵蓋 {len(tp['videos']):,} 支影片，占全部影片 {len(tp['videos']) / len(df):.0%}）")
-            st.dataframe(tp["summary"], hide_index=True, use_container_width=True)
-            st.bar_chart(tp["summary"].set_index("議題")["views"])
-            pick = st.selectbox("查看某議題的影片（檢查分類是否合理）", tp["summary"]["議題"].tolist(), key=K + "topic_pick")
-            vt = tp["videos"]
-            st.dataframe(vt[vt["topic"] == pick].sort_values("views", ascending=False)[["title", "format", "views"]]
-                         .rename(columns={"title": "標題", "format": "格式", "views": "觀看"}),
-                         hide_index=True, use_container_width=True)
-            st.caption("分析結果已加入下方對話的資料中。")
-        else:
-            tp = None
+    tp = topic_panel(df, prefix=K, ask=ask, provider=provider, model=model, data_key=(label, start, end),
+                     metric="views", labels=LABELS, channel_total=total, limit_videos=True,
+                     video_cols=["title", "format", "views"], display=show_cn, intro=f"範圍：{label}。")
 
     # ---------- 6. 摘要與對話 ----------
-    st.divider()
-    st.markdown("### 💬 用 AI 分析這份資料")
-    st.caption("AI 會讀到各頻道排名表（程式精確計算）與各頻道熱門影片標題。")
+    def context() -> str:
+        text = cy.build_context(rank, df, start, end, info, topic_summary=tp["summary"] if tp else None)
+        if tp:
+            text += "\n\n【各議題熱門影片】\n" + topic_top_videos_text(tp["videos"], 6, "views")
+        return text
 
-    history = st.session_state.setdefault(K + "chat", [])
-    for msg in history:
-        with st.chat_message(msg["role"]):
-            st.markdown(msg["content"])
-            if msg.get("by"):
-                st.caption(msg["by"])
+    def report_controls(col) -> dict:
+        return {"n_top": int(col.number_input("摘要：每個分類取前幾名", 1, 20, 5, key=K + "n_top"))}
 
-    with st.form(K + "chat_form", clear_on_submit=True):
-        prompt = st.text_area("輸入你的 prompt", height=110,
-                              placeholder="例如：哪些頻道靠 SHORTS 撐起流量？它們的熱門議題有什麼共通點？")
-        sent = st.form_submit_button(f"送出（{provider}）")
-    c1, c2 = st.columns([1, 1])
-    n_top = int(c2.number_input("摘要：每個分類取前幾名", 1, 20, 5, key=K + "n_top"))
-    report_clicked = c1.button("📝 一鍵產生各頻道流量重點摘要", key=K + "report_btn",
-                               help="依排名，用固定格式為各分類前幾名寫一兩句流量重點（結構與數字由程式提供）")
-    if history and st.button("🗑️ 清除對話", key=K + "chat_clear"):
-        st.session_state[K + "chat"] = []
-        st.rerun()
-
-    run_prompt = prompt.strip() if (sent and prompt.strip()) else (cy.SUMMARY_QUESTION if report_clicked else "")
-    if run_prompt:
-        if report_clicked and not sent:
-            context = f"區間：{start} ~ {end}（{info['mode']}）\n\n" + cy.build_summary_text(rank, df, n_top)
-        else:
-            context = cy.build_context(rank, df, start, end, info,
-                                       topic_summary=tp["summary"] if tp else None)
-            if tp:
-                context += "\n\n【各議題熱門影片】\n" + topic_top_videos_text(tp["videos"], 6, "views")
-        convo = "\n".join(f"{'使用者' if m['role'] == 'user' else 'AI'}：{m['content'][:1500]}" for m in history[-6:])
-        text = context + (f"\n\n【先前對話】\n{convo}" if convo else "")
-        try:
-            with st.spinner(f"{provider} 分析中…"):
-                answer = ask_llm(provider, model, text, run_prompt, system=cy.SYSTEM)
-            history.append({"role": "user", "content": "（一鍵產生各頻道流量重點摘要）" if report_clicked and not sent else run_prompt})
-            history.append({"role": "assistant", "content": answer, "by": f"{provider}｜{model}"})
-            st.rerun()
-        except Exception as e:
-            st.error(f"分析失敗：{explain_error(provider, e)}")
+    chat_panel(prefix=K, ask=ask, provider=provider, model=model, context=context,
+               caption="AI 會讀到各頻道排名表（程式精確計算）與各頻道熱門影片標題。",
+               placeholder="例如：哪些頻道靠 SHORTS 撐起流量？它們的熱門議題有什麼共通點？",
+               report_label="📝 一鍵產生各頻道流量重點摘要",
+               report_help="依排名，用固定格式為各分類前幾名寫一兩句流量重點（結構與數字由程式提供）",
+               report_question=cy.SUMMARY_QUESTION, report_controls=report_controls,
+               report_context=lambda n_top: f"區間：{start} ~ {end}（{info['mode']}）\n\n"
+                                            + cy.build_summary_text(rank, df, n_top))

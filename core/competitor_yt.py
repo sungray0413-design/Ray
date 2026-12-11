@@ -8,14 +8,13 @@
 data/competitor.db，「某區間觀看數 = 區間末快照 − 區間前快照」。
 還沒累積到區間前快照時，對區間內發布的影片用「累計觀看數」近似。
 
-API Key：.streamlit/secrets.toml 或環境變數 YOUTUBE_API_KEY。
+API Key：YOUTUBE_API_KEY（讀取方式見 core/config.py）。
 額度：免費每日 10,000 units（整個 Cloud 專案共用）。list 類每次 1 unit（最多 50 筆）；
       用「名稱」搜尋頻道的 search.list 每次 100 units；有網址或 @帳號就只要 1 unit。
 """
 from __future__ import annotations
 
 import json
-import os
 import re
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor
@@ -26,10 +25,11 @@ from urllib.parse import unquote
 
 import pandas as pd
 
-ROOT = Path(__file__).parent.parent
-DB_PATH = ROOT / "data" / "competitor.db"
-POOL_SEED = ROOT / "config" / "competitor_pool.json"   # {分類: [頻道名稱, ...]}（順序＝項次）
-OWN_CACHE = ROOT / "config" / "yt_channels.json"       # 自家頻道登錄簿（YouTube 分析分頁產生）
+from core.config import COMPETITOR_DB, COMPETITOR_POOL_FILE, OWN_CHANNELS_FILE, get_secret
+
+DB_PATH = COMPETITOR_DB
+POOL_SEED = COMPETITOR_POOL_FILE   # {分類: [頻道名稱, ...]}（順序＝項次）
+OWN_CACHE = OWN_CHANNELS_FILE      # 自家頻道登錄簿（YouTube 分析分頁產生）
 
 CHANNEL_ID_RE = re.compile(r"UC[\w-]{22}")
 HANDLE_RE = re.compile(r"@([^\s/?&#]+)")
@@ -75,23 +75,7 @@ CREATE INDEX IF NOT EXISTS idx_snap_video ON snapshots(video_id);
 
 # ---------------------------------------------------------------- 基礎
 def get_api_key() -> str:
-    val = ""
-    try:
-        import streamlit as st
-        val = str(st.secrets.get("YOUTUBE_API_KEY", "") or "")
-    except Exception:
-        val = ""
-    if not val:
-        val = os.environ.get("YOUTUBE_API_KEY", "")
-    if not val:   # 從排程腳本（非 Streamlit 程序）執行時，直接讀 secrets.toml
-        f = ROOT / ".streamlit" / "secrets.toml"
-        if f.is_file():
-            try:
-                import tomllib
-                val = str(tomllib.loads(f.read_text(encoding="utf-8")).get("YOUTUBE_API_KEY", "") or "")
-            except Exception:
-                val = ""
-    return val.strip()
+    return get_secret("YOUTUBE_API_KEY")
 
 
 def has_api_key() -> bool:
@@ -124,10 +108,14 @@ def api_error(e: Exception) -> str:
     return msg[:300]
 
 
-@contextmanager
-def _db():
-    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
-    con = sqlite3.connect(DB_PATH, timeout=30)
+_schema_ready = False
+
+
+def _ensure_schema(con) -> None:
+    """建表與舊版資料庫補欄位。每個程序只需要做一次（以前每次連線都做，拖慢每一次畫面更新）。"""
+    global _schema_ready
+    if _schema_ready:
+        return
     con.executescript(SCHEMA)
     cols = {r[1] for r in con.execute("PRAGMA table_info(channels)")}   # 舊版資料庫補欄位
     for col, ddl in (("is_own", "INTEGER DEFAULT 0"), ("tracked", "INTEGER DEFAULT 1")):
@@ -136,6 +124,16 @@ def _db():
     cs = {r[1] for r in con.execute("PRAGMA table_info(channel_stats)")}
     if "subs" not in cs:
         con.execute("ALTER TABLE channel_stats ADD COLUMN subs INTEGER")
+    con.execute("CREATE INDEX IF NOT EXISTS idx_snap_date ON snapshots(snap_date)")   # 依日期挑快照時用
+    con.commit()
+    _schema_ready = True
+
+
+@contextmanager
+def _db():
+    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+    con = sqlite3.connect(DB_PATH, timeout=30)
+    _ensure_schema(con)
     try:
         yield con
         con.commit()
@@ -326,6 +324,12 @@ def register_channels(lines: list[str], category: str = UNCATEGORIZED) -> list[d
             note = "已加入競頻（歸類為「未分類」）"
         rows.append({"輸入": raw, "結果": "✅", "頻道": title, "說明": note})
     return rows
+
+
+def own_tracked_count() -> int:
+    """自家頻道中，目前有被追蹤（用公開數據對照）的數量。"""
+    with _db() as con:
+        return con.execute("SELECT COUNT(*) FROM channels WHERE is_own=1 AND tracked=1").fetchone()[0]
 
 
 def set_track_own(flag: bool) -> None:
@@ -718,4 +722,4 @@ def build_context(rank: pd.DataFrame, df: pd.DataFrame, start: date, end: date, 
                     + d[["format", "title", "views"]].to_csv(index=False, header=False))
     if topic_summary is not None:
         head.append("【議題統計（程式精確加總）】\n" + topic_summary.to_csv(index=False))
-    return "\n\n".join(head)
+    return "\n\n".join(head)
