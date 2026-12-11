@@ -1,0 +1,16 @@
+# Python
+.venv/
+__pycache__/
+*.pyc
+
+# 金鑰 / 權杖
+.streamlit/secrets.toml
+config/client_secret.json
+config/yt_token.json
+config/yt_tokens/
+.env
+
+# 資料庫與資料
+data/
+*.db
+*.sqlite3
