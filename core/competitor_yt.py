@@ -333,16 +333,6 @@ def set_track_own(flag: bool) -> None:
         con.execute("UPDATE channels SET tracked=? WHERE is_own=1", (int(flag),))
 
 
-def remove_channels(channel_ids: list[str]) -> None:
-    """移除頻道與它的快照；清單裡的對應項目退回「待解析」。"""
-    with _db() as con:
-        for cid in channel_ids:
-            con.execute("DELETE FROM snapshots WHERE video_id IN (SELECT video_id FROM videos WHERE channel_id=?)", (cid,))
-            con.execute("DELETE FROM videos WHERE channel_id=?", (cid,))
-            con.execute("DELETE FROM channels WHERE channel_id=?", (cid,))
-            con.execute("UPDATE pool SET channel_id=NULL, matched_title=NULL, status=? WHERE channel_id=?", (PENDING, cid))
-
-
 def channel_meta(include_own: bool = False) -> pd.DataFrame:
     """目前追蹤中的頻道：channel_id, name(顯示名稱), title(YouTube 頻道名), category, order_no, is_own, cat_ord。"""
     with _db() as con:
@@ -728,4 +718,4 @@ def build_context(rank: pd.DataFrame, df: pd.DataFrame, start: date, end: date, 
                     + d[["format", "title", "views"]].to_csv(index=False, header=False))
     if topic_summary is not None:
         head.append("【議題統計（程式精確加總）】\n" + topic_summary.to_csv(index=False))
-    return "\n\n".join(head)
+    return "\n\n".join(head)

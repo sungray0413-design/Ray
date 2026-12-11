@@ -8,8 +8,6 @@ import re
 
 import pandas as pd
 
-from core.ai_analysis import analyze_text
-
 CHUNK = 100  # 每次請 AI 分類的影片數
 
 
@@ -23,8 +21,7 @@ def _parse_json(text: str) -> dict:
         return {}
 
 
-def _classify_chunk(lines: list[str], topics: list[str], ask=None) -> dict:
-    ask = ask or analyze_text
+def _classify_chunk(lines: list[str], topics: list[str], ask) -> dict:
     question = (
         f"請替下列每支影片，從這些議題中選一個最適合的：{'、'.join(topics)}。"
         "每行格式為「編號|標題|標籤」。"
@@ -40,7 +37,7 @@ def _classify_chunk(lines: list[str], topics: list[str], ask=None) -> dict:
 
 def classify_videos(videos: pd.DataFrame, topics: list[str], cache: dict, progress=None, llm=None) -> pd.Series:
     """回傳與 videos 同 index 的議題 Series。cache 用來避免重複請 AI 分類同一支影片。
-    llm：可選，函式 (text, question) -> str；沒給就用 core.ai_analysis.analyze_text。"""
+    llm：函式 (text, question) -> str，負責呼叫 AI。"""
     topics = [t.strip() for t in topics if t.strip()]
     if "其他" not in topics:
         topics.append("其他")
@@ -102,79 +99,6 @@ def topic_top_videos_text(v: pd.DataFrame, n: int = 5, metric: str = "views") ->
     return "\n".join(out)
 
 
-# =====================================================================
-# 議題流量分析：AI 歸納議題 → 每支影片貼標籤 → 程式精確加總 → 報告
-# =====================================================================
-def _parse_json_list(text: str) -> list:
-    m = re.search(r"\[.*\]", text or "", re.S)
-    if not m:
-        return []
-    try:
-        data = json.loads(m.group(0))
-    except json.JSONDecodeError:
-        return []
-    return [str(x).strip() for x in data if str(x).strip()] if isinstance(data, list) else []
-
-
-def discover_topics(df: pd.DataFrame, metric: str, llm, n_topics: int = 10,
-                    top_n: int = 250, rand_n: int = 150, metric_label: str = "觀看次數") -> list[str]:
-    """請 AI 從標題歸納出這段期間的主要議題名稱（事件/主題層級，例如「颱風災害」「法國示威」）。
-    取 metric 最高的 top_n 支＋其餘影片隨機抽 rand_n 支，讓長尾的議題也有機會被看見。"""
-    d = df.copy()
-    d["title"] = d["title"].fillna("(無標題)") if "title" in d.columns else "(無標題)"
-    d = d.sort_values(metric, ascending=False)
-    tail = d.iloc[top_n:]
-    pick = pd.concat([d.head(top_n), tail.sample(min(rand_n, len(tail)), random_state=0) if len(tail) else tail])
-    lines = [f"{str(r['title'])[:60]}｜{metric_label} {int(r[metric]):,}" for _, r in pick.iterrows()]
-    question = (
-        f"以上是某個 YouTube 頻道在一段期間內的影片標題（約 {len(lines)} 支，含{metric_label}）。"
-        f"請歸納出 {n_topics} 個以內的主要議題。要求：1) 以具體的主題或事件命名（例如「台灣政治」「颱風災害」「法國示威」「名人軼事」），"
-        "不要用「新聞」「其他事件」這種籠統名稱；2) 每個名稱不超過 8 個字；3) 議題之間盡量不要重疊；"
-        "4) 觀看數高的主題優先；5) 最後一定要有「其他」。"
-        "只輸出一個 JSON 陣列，內容是議題名稱字串，不要任何其他文字或程式碼區塊標記。"
-    )
-    for _ in range(2):
-        topics = _parse_json_list(llm("\n".join(lines), question))
-        if topics:
-            topics = [t for t in dict.fromkeys(topics) if t != "其他"][:n_topics]
-            return topics + ["其他"]
-    raise RuntimeError("AI 回傳的議題清單無法解析，請再試一次，或改用「我自己指定議題」。")
-
-
-def analyze_topics(df: pd.DataFrame, topics: list[str], cache: dict, llm, main: str,
-                   labels: dict | None = None, progress=None, top_n: int = 6) -> dict:
-    """替每支影片貼議題標籤，並精確加總。回傳 videos / summary / top_text。"""
-    v = df.copy()
-    v["topic"] = classify_videos(v, topics, cache, progress=progress, llm=llm)
-    return {"videos": v, "summary": summarize_topics(v, labels, main),
-            "top_text": topic_top_videos_text(v, top_n, main)}
-
-
-DEFAULT_REPORT_INSTRUCTION = (
-    "請用繁體中文寫一份「議題流量報告」。依頻道分段，每段以《頻道名》開頭。"
-    "每個頻道挑出流量最高的 2～4 個議題，使用我提供的精確數字（以「萬」為單位，例如 767 萬觀看數）並標註影片支數，"
-    "再用一兩句話根據該議題熱門影片的標題，說明內容（人物、事件）。"
-    "不要自行重算或編造數字與人物；「其他」不當成主要議題；若頻道有「未列入」的差額，請在該頻道末尾簡短註明。"
-)
-
-
-def build_topic_report_prompt(reports: dict, labels: dict, localize) -> str:
-    """把各頻道的議題統計整理成給 AI 的文字。reports: {頻道名: {...}}，localize: 欄位中文化函式。"""
-    parts = []
-    for ch, r in reports.items():
-        m = r["metric"]
-        head = [f"=== 《{ch}》 ===", f"區間：{r['start']} ~ {r['end']}；主要指標：{labels.get(m, m)}（議題依此排序）"]
-        totals, df_sum = r.get("totals") or {}, r.get("sums") or {}
-        gap = [f"{labels.get(c, c)}：頻道總量 {t:,.0f}，影片表加總 {df_sum.get(c, 0):,.0f}"
-               f"（涵蓋 {df_sum.get(c, 0) / t:.1%}）" for c, t in totals.items() if t]
-        if gap:
-            head.append("頻道總量對帳（差額為未列入的影片）：" + "；".join(gap))
-        head.append("【議題統計（程式精確加總）】\n" + localize(r["summary"]).to_csv(index=False))
-        head.append("【各議題熱門影片（標題,指標值）】\n" + r["top_text"])
-        parts.append("\n".join(head))
-    return "\n\n".join(parts)
-
-
 # ---------- 讓 AI 自己找出這段期間的主要議題 ----------
 def _parse_json_list(text: str) -> list:
     m = re.search(r"\[.*\]", text or "", re.S)
@@ -234,4 +158,4 @@ def auto_classify(videos: pd.DataFrame, ask, cache: dict, metric: str = "views",
                 series = series.copy()
                 series.loc[sub_series.index] = sub_series
                 topics = topics + extra
-    return series, topics
+    return series, topics

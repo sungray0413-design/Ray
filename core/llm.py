@@ -147,3 +147,33 @@ def explain_error(provider: str, e: Exception) -> str:
     if "model_not_found" in low or ("404" in low and "model" in low) or "not_found_error" in low:
         return f"找不到這個模型 ID，或你的帳號沒有使用權限。請按「列出可用模型」挑選，或確認拼字。\n原始錯誤：{msg[:300]}"
     return msg
+
+
+# ---------- 畫面：選擇 AI 服務與模型（YouTube 分析、競頻分析兩個分頁共用）----------
+def model_picker(prefix: str) -> tuple[str, str]:
+    """prefix：元件 key 的前綴（例如 "yt_"、"cp_"），避免兩個分頁的元件撞名。預設選 Gemini。"""
+    import streamlit as st
+    providers = list(PROVIDERS)
+    default_idx = next((i for i, p in enumerate(providers) if "gemini" in p.lower()), 0)
+    c1, c2, c3 = st.columns([1.2, 1.8, 1])
+    provider = c1.selectbox("AI 服務", providers, index=default_idx, key=prefix + "provider")
+    cfg = PROVIDERS[provider]
+    options = st.session_state.get(f"{prefix}models_{provider}") or cfg["models"]
+    choice = c2.selectbox("模型", list(options) + ["自訂…"], key=f"{prefix}model_sel_{provider}")
+    model = choice
+    if choice == "自訂…":
+        model = c2.text_input("自訂模型 ID", key=f"{prefix}model_custom_{provider}", placeholder="貼上模型 ID")
+    c3.markdown("<div style='height:1.9rem'></div>", unsafe_allow_html=True)
+    if c3.button("🔄 列出可用模型", key=f"{prefix}list_models_{provider}"):
+        try:
+            with st.spinner("正在查詢可用模型…"):
+                st.session_state[f"{prefix}models_{provider}"] = list_models(provider)
+            st.rerun()
+        except Exception as e:
+            st.error(f"查詢失敗：{explain_error(provider, e)}")
+    if has_key(provider):
+        st.caption(f"✅ 已偵測到 {provider} 的 API Key")
+    else:
+        st.caption(f"⚠️ 找不到 {provider} 的 API Key，請在 .streamlit/secrets.toml 加入 "
+                   f"{' 或 '.join(cfg['keys'])}，並重啟 Streamlit。")
+    return provider, (model or "").strip()

@@ -19,7 +19,6 @@ from google.auth.transport.requests import AuthorizedSession, Request
 from google.oauth2.credentials import Credentials
 from google_auth_oauthlib.flow import InstalledAppFlow
 from googleapiclient.discovery import build
-from googleapiclient.errors import HttpError
 
 ROOT = Path(__file__).parent.parent
 CLIENT_SECRET = ROOT / "config" / "client_secret.json"   # 從 Google Cloud 下載
@@ -33,22 +32,6 @@ PARTNER_OWNERS_URL = "https://youtubepartner.googleapis.com/youtube/partner/v1/c
 CHANNEL_ID_RE = re.compile(r"UC[\w-]{22}")
 CHANNEL_CACHE = ROOT / "config" / "yt_channels.json"   # 頻道清單快取
 ALL_CHANNELS = "★ 全部頻道（CtiTV Inc.）"   # 下拉選單的特殊選項：以內容擁有者身分一次下載所有頻道
-
-TRAFFIC_LABELS = {
-    "YT_SEARCH": "YouTube 搜尋",
-    "RELATED_VIDEO": "建議影片",
-    "SUGGESTED_VIDEO": "建議影片",
-    "BROWSE_FEATURES": "瀏覽功能（首頁/訂閱內容）",
-    "EXT_URL": "外部網站",
-    "NO_LINK_EMBEDDED": "嵌入式播放器",
-    "NO_LINK_OTHER": "直接輸入或不明",
-    "PLAYLIST": "播放清單",
-    "YT_CHANNEL": "頻道頁面",
-    "NOTIFICATION": "通知",
-    "SHORTS": "Shorts 動態",
-    "END_SCREEN": "結束畫面",
-    "YT_OTHER_PAGE": "其他 YouTube 頁面",
-}
 
 # ---------- 多執行緒：googleapiclient 的 service 物件不是 thread-safe，每個執行緒各建一份 ----------
 _tls = threading.local()
@@ -347,9 +330,7 @@ def _video_info_parallel(creds: Credentials, video_ids: list[str], workers: int 
     return pd.concat(frames, ignore_index=True)
 
 
-VIDEO_METRICS = ("views,estimatedMinutesWatched,averageViewDuration,averageViewPercentage,"
-                 "likes,comments,subscribersGained")
-TOP_LIMIT = 200  # Top videos 報表單次最多 200 筆，而且不支援 startIndex 翻頁（翻頁會得到 400）
+TOP_LIMIT = 200  # Top videos 報表單次最多 200 筆
 AVERAGE_METRICS = ("averageViewDuration", "averageViewPercentage")  # 平均類指標：合併時用觀看次數加權
 
 
@@ -370,32 +351,6 @@ def _merge_video_frames(frames: list, metrics: str, sort: str) -> pd.DataFrame:
         for a in avgs:
             g[a] = (g[a] / g["views"]).where(g["views"] > 0, 0.0)
     return g.sort_values(sort.lstrip("-"), ascending=not sort.startswith("-")).reset_index(drop=True)
-
-
-def _query_all_videos(analytics, ctx: dict, start: date, end: date, metrics: str = VIDEO_METRICS,
-                      sort: str = "-views", stats: dict | None = None) -> pd.DataFrame:
-    """取得區間內的影片表。單次最多 200 支且不能翻頁，所以回傳滿 200 筆時把日期區間對半切開，
-    分別查詢後依影片加總，直到每一段都不滿 200 筆（或已縮到單日）。（fetch_report 使用）"""
-    stats = stats if stats is not None else {}
-    page = None
-    try:
-        page = _query(analytics, ctx, start, end, metrics, dimensions="video", sort=sort, max_results=TOP_LIMIT)
-    except HttpError as e:
-        status = int(getattr(getattr(e, "resp", None), "status", 0) or 0)
-        if status < 500 or start >= end:   # 4xx 或已縮到單日：不是切小能解決的，直接丟出
-            raise
-        stats["server_errors"] = stats.get("server_errors", 0) + 1   # YouTube 伺服器暫時出錯：切小再試
-    if page is not None:
-        if len(page) < TOP_LIMIT:
-            return page
-        if start >= end:  # 單日仍滿 200 支：只能取前 200，名次很後面的影片會漏掉
-            stats["truncated_days"] = stats.get("truncated_days", 0) + 1
-            return page
-        stats["splits"] = stats.get("splits", 0) + 1
-    mid = start + (end - start) // 2
-    left = _query_all_videos(analytics, ctx, start, mid, metrics, sort, stats)
-    right = _query_all_videos(analytics, ctx, mid + timedelta(days=1), end, metrics, sort, stats)
-    return _merge_video_frames([left, right], metrics, sort)
 
 
 UPLOAD_BATCH = 200   # 每批用 video==ID1,ID2,... 查詢的影片數（文件上限 500，保守用 200 避免網址過長）
@@ -453,65 +408,6 @@ def _query_videos_exact(creds: Credentials, ctx: dict, start: date, end: date, m
             if progress:
                 progress(done, len(batches))
     return _merge_video_frames(frames, metrics, sort)
-
-
-def fetch_report(channel_name: str, start: date, end: date) -> dict:
-    """回傳：daily / traffic / search_terms / videos 四張表，以及 channel_title、mode"""
-    creds = get_credentials()
-    ctx = resolve_channel(creds, channel_name)
-    analytics = build("youtubeAnalytics", "v2", credentials=creds)
-    youtube = build("youtube", "v3", credentials=creds)
-
-    daily = _query(analytics, ctx, start, end, "views,estimatedMinutesWatched,subscribersGained",
-                   dimensions="day", sort="day")
-
-    traffic = _query(analytics, ctx, start, end, "views,estimatedMinutesWatched",
-                     dimensions="insightTrafficSourceType", sort="-views")
-    if not traffic.empty:
-        traffic["來源"] = traffic["insightTrafficSourceType"].map(TRAFFIC_LABELS).fillna(
-            traffic["insightTrafficSourceType"])
-
-    try:  # 搜尋字詞（資料量太小時可能為空）
-        search_terms = _query(analytics, ctx, start, end, "views,estimatedMinutesWatched",
-                              dimensions="insightTrafficSourceDetail",
-                              filters="insightTrafficSourceType==YT_SEARCH",
-                              sort="-views", max_results=25)
-    except Exception:
-        search_terms = pd.DataFrame()
-
-    videos = _query_all_videos(analytics, ctx, start, end)
-    if not videos.empty:
-        info = _video_info(youtube, videos["video"].tolist())
-        videos = videos.merge(info, on="video", how="left")
-
-    return {"daily": daily, "traffic": traffic, "search_terms": search_terms, "videos": videos,
-            "channel_title": ctx["title"], "mode": ctx["mode"]}
-
-
-# ---------- 給 AI 的文字 ----------
-def build_ai_prompt(report: dict, start: date, end: date, channel_name: str = "",
-                    topic_summary: pd.DataFrame | None = None, topic_top_text: str = "") -> str:
-    d, t, s, v = report["daily"], report["traffic"], report["search_terms"], report["videos"]
-    parts = [f"YouTube 頻道「{channel_name}」數據，區間 {start} ~ {end}", f"總觀看數：{int(d['views'].sum()) if not d.empty else 0}"]
-    if topic_summary is not None:
-        parts += ["\n[議題流量占比（由程式精確加總，請直接引用這些數字，不要自行重算）]",
-                  topic_summary.to_csv(index=False),
-                  "\n[各議題觀看數最高的影片]", topic_top_text]
-    if not t.empty:
-        parts += ["\n[流量來源]", t[["來源", "views", "estimatedMinutesWatched"]].to_csv(index=False)]
-    if not s.empty:
-        parts += ["\n[YouTube 搜尋字詞]", s.to_csv(index=False)]
-    if not v.empty:
-        # 有議題統計時，總量已由程式加總，明細只需少量範例；否則取前 150 支避免內容過長
-        ai_max_videos = 30 if topic_summary is not None else 150
-        cols = ["title", "published", "tags", "views", "averageViewPercentage", "likes", "comments", "subscribersGained"]
-        top = v.head(ai_max_videos)
-        parts += [f"\n[影片表現（依觀看數排序，共 {len(v)} 支，以下列出前 {len(top)} 支；"
-                  f"這 {len(top)} 支合計 {int(top['views'].sum())} 次觀看，全部影片合計 {int(v['views'].sum())} 次）]",
-                  top[[c for c in cols if c in top.columns]].to_csv(index=False)]
-    if not d.empty:
-        parts += ["\n[每日觀看數]", d[["day", "views"]].to_csv(index=False)]
-    return "\n".join(parts)
 
 
 # =====================================================================
@@ -712,4 +608,4 @@ def build_dataset_context(ds: dict, max_rows: int | None = None, topic_summary: 
     shown = df if max_rows is None else df.head(max_rows)
     note = f"，僅列出前 {len(shown)} 列，其餘省略（上方加總涵蓋全部列）" if len(df) > len(shown) else "，已包含全部列"
     parts.append(f"【資料（CSV{note}）】\n" + localize(shown).to_csv(index=False))
-    return "\n\n".join(parts)
+    return "\n\n".join(parts)

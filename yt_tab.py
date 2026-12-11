@@ -8,7 +8,7 @@ from datetime import date, timedelta
 
 import streamlit as st
 
-from core.llm import PROVIDERS, ask_llm, explain_error, has_key, list_models
+from core.llm import ask_llm, explain_error, model_picker
 from core.youtube_analytics import (ADDITIVE, ALL_CHANNELS, METRIC_LABELS, SORTABLE, build_dataset_context,
                                     channel_breakdown, fetch_dataset, list_channels, localize, register_channels)
 from core.yt_topics import auto_classify, classify_videos, summarize_topics, topic_top_videos_text
@@ -46,34 +46,6 @@ def _channel_picker() -> str:
                             [ALL_CHANNELS] + list(options), index=1, key="yt_channel_sel")
     return st.text_input("頻道名稱", key="yt_channel",
                          placeholder="輸入頻道名稱、@帳號或頻道 ID；也可先用上方「加入頻道」批次登錄")
-
-
-def _model_picker() -> tuple[str, str]:
-    """選擇 AI 服務與模型（預設 Gemini）。每個服務各自記住上次的選擇。"""
-    providers = list(PROVIDERS)
-    default_idx = next((i for i, p in enumerate(providers) if "gemini" in p.lower()), 0)
-    c1, c2, c3 = st.columns([1.2, 1.8, 1])
-    provider = c1.selectbox("AI 服務", providers, index=default_idx, key="yt_provider")
-    cfg = PROVIDERS[provider]
-    options = st.session_state.get(f"yt_models_{provider}") or cfg["models"]
-    choice = c2.selectbox("模型", list(options) + ["自訂…"], key=f"yt_model_sel_{provider}")
-    model = choice
-    if choice == "自訂…":
-        model = c2.text_input("自訂模型 ID", key=f"yt_model_custom_{provider}", placeholder="貼上模型 ID")
-    c3.markdown("<div style='height:1.9rem'></div>", unsafe_allow_html=True)
-    if c3.button("🔄 列出可用模型", key=f"yt_list_models_{provider}"):
-        try:
-            with st.spinner("正在查詢可用模型…"):
-                st.session_state[f"yt_models_{provider}"] = list_models(provider)
-            st.rerun()
-        except Exception as e:
-            st.error(f"查詢失敗：{explain_error(provider, e)}")
-    if has_key(provider):
-        st.caption(f"✅ 已偵測到 {provider} 的 API Key")
-    else:
-        st.caption(f"⚠️ 找不到 {provider} 的 API Key，請在 .streamlit/secrets.toml 加入 "
-                   f"{' 或 '.join(cfg['keys'])}，並重啟 Streamlit。")
-    return provider, (model or "").strip()
 
 
 def render_youtube_tab():
@@ -178,7 +150,7 @@ def render_youtube_tab():
     # ---------- 4. 選擇 AI ----------
     st.divider()
     st.markdown("### 🤖 選擇 AI")
-    provider, model = _model_picker()
+    provider, model = model_picker("yt_")
 
     # ---------- 5. 議題分析（選用）----------
     if main:
@@ -288,4 +260,4 @@ def render_youtube_tab():
             st.rerun()
         except Exception as e:
             st.error(f"分析失敗：{explain_error(provider, e)}")
-            st.caption(f"你剛才的 prompt：{run_prompt[:200]}")
+            st.caption(f"你剛才的 prompt：{run_prompt[:200]}")

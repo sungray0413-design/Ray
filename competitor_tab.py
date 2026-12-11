@@ -10,38 +10,11 @@ import pandas as pd
 import streamlit as st
 
 from core import competitor_yt as cy
-from core.llm import PROVIDERS, ask_llm, explain_error, has_key, list_models
+from core.llm import ask_llm, explain_error, model_picker
 from core.yt_topics import auto_classify, classify_videos, summarize_topics, topic_top_videos_text
 
 K = "cp_"   # session_state / widget key 前綴，避免和 YouTube 分析分頁的元件撞名
 LABELS = {"views": "觀看次數"}
-
-
-# ---------------------------------------------------------------- AI 選擇器
-def _model_picker() -> tuple[str, str]:
-    providers = list(PROVIDERS)
-    default_idx = next((i for i, p in enumerate(providers) if "gemini" in p.lower()), 0)
-    c1, c2, c3 = st.columns([1.2, 1.8, 1])
-    provider = c1.selectbox("AI 服務", providers, index=default_idx, key=K + "provider")
-    cfg = PROVIDERS[provider]
-    options = st.session_state.get(f"{K}models_{provider}") or cfg["models"]
-    choice = c2.selectbox("模型", list(options) + ["自訂…"], key=f"{K}model_sel_{provider}")
-    model = choice
-    if choice == "自訂…":
-        model = c2.text_input("自訂模型 ID", key=f"{K}model_custom_{provider}", placeholder="貼上模型 ID")
-    c3.markdown("<div style='height:1.9rem'></div>", unsafe_allow_html=True)
-    if c3.button("🔄 列出可用模型", key=f"{K}list_models_{provider}"):
-        try:
-            with st.spinner("正在查詢可用模型…"):
-                st.session_state[f"{K}models_{provider}"] = list_models(provider)
-            st.rerun()
-        except Exception as e:
-            st.error(f"查詢失敗：{explain_error(provider, e)}")
-    if has_key(provider):
-        st.caption(f"✅ 已偵測到 {provider} 的 API Key")
-    else:
-        st.caption(f"⚠️ 找不到 {provider} 的 API Key，請在 .streamlit/secrets.toml 加入 {' 或 '.join(cfg['keys'])}")
-    return provider, (model or "").strip()
 
 
 # ---------------------------------------------------------------- 頻道清單
@@ -344,7 +317,7 @@ def render_competitor_tab():
     # ---------- 4. 選擇 AI ----------
     st.divider()
     st.markdown("### 🤖 選擇 AI")
-    provider, model = _model_picker()
+    provider, model = model_picker(K)
     ask = lambda text, q: ask_llm(provider, model, text, q, system=cy.SYSTEM)
 
     # ---------- 5. 議題分析 ----------
@@ -376,7 +349,7 @@ def render_competitor_tab():
                     v["topic"] = classify_videos(v, used, cache, progress=prog, llm=ask)
                 st.session_state[K + "topics"] = {
                     "key": (label, start, end), "videos": v, "topics": used,
-                    "summary": summarize_topics(v, LABELS, "views", cov[1] if cov else total)}
+                    "summary": summarize_topics(v, LABELS, "views", total)}
             except Exception as e:
                 st.error(f"議題分析失敗：{explain_error(provider, e)}")
             finally:
@@ -438,4 +411,4 @@ def render_competitor_tab():
             history.append({"role": "assistant", "content": answer, "by": f"{provider}｜{model}"})
             st.rerun()
         except Exception as e:
-            st.error(f"分析失敗：{explain_error(provider, e)}")
+            st.error(f"分析失敗：{explain_error(provider, e)}")
