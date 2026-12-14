@@ -3,17 +3,22 @@ chcp 65001 >nul
 title Streamlit
 cd /d "%~dp0"
 
-rem ---- Python to use. Default: .venv next to this file; otherwise system python. ----
-rem ---- If your venv is somewhere else, replace the next line with its full path, e.g. ----
-rem ---- set "PY=D:\詠聰離職交接程式\python\yt_video_reports\.venv\Scripts\python.exe" ----
+rem ---- 使用這個資料夾裡的虛擬環境 venv ----
 set "PY=%~dp0venv\Scripts\python.exe"
-if not exist "%PY%" set "PY=python"
+if not exist "%PY%" (
+    echo [ERROR] 找不到虛擬環境：%PY%
+    echo 請在這個資料夾執行：
+    echo   py -3.12 -m venv venv
+    echo   venv\Scripts\python.exe -m pip install -r requirements.txt
+    echo.
+    pause
+    exit /b 1
+)
 
 "%PY%" -c "import streamlit" >nul 2>&1
 if errorlevel 1 (
-    echo [ERROR] streamlit is not installed for this Python:
-    "%PY%" -c "import sys; print(sys.executable)"
-    echo Install it with:  "%PY%" -m pip install streamlit
+    echo [ERROR] 這個環境還沒安裝套件，請執行：
+    echo   venv\Scripts\python.exe -m pip install -r requirements.txt
     echo.
     pause
     exit /b 1
