@@ -15,3 +15,5 @@ config/yt_tokens/
 data/
 *.db
 *.sqlite3
+logs/
+.pytest_cache/

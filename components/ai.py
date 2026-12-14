@@ -1,10 +1,10 @@
 """components/ai.py
-兩個分頁（YouTube 分析、競頻分析）共用的 AI 畫面元件：
+兩個頁面（YouTube 分析、競頻分析）共用的 AI 畫面元件：
   - model_picker：選擇 AI 服務與模型
   - topic_panel：議題分析（AI 貼標籤，數字由程式精確加總）
   - chat_panel：用 AI 對話分析資料，可加一顆「一鍵產生摘要」按鈕
 
-prefix 是每個元件 key 的前綴（"yt_"、"cp_"），讓兩個分頁的元件不會撞名。
+prefix 是每個元件 key 的前綴（"yt_"、"cp_"），讓兩個頁面的元件不會撞名。
 """
 from __future__ import annotations
 
@@ -14,10 +14,13 @@ from typing import Callable
 import pandas as pd
 import streamlit as st
 
+from components.state import ensure_option
 from core.llm import PROVIDERS, explain_error, has_key, list_models
+from core.log import get_logger
 from core.yt_topics import auto_classify, classify_videos, summarize_topics
 
 Ask = Callable[[str, str], str]   # (資料文字, 問題) -> AI 回答
+log = get_logger(__name__)
 DEFAULT_TOPICS = "政治, 社會, 財經, 國際, 娛樂, 生活健康, 體育, 其他"
 
 
@@ -27,12 +30,15 @@ DEFAULT_TOPICS = "政治, 社會, 財經, 國際, 娛樂, 生活健康, 體育, 
 def model_picker(prefix: str) -> tuple[str, str]:
     """回傳 (AI 服務, 模型 ID)。預設選 Gemini，每個服務各自記住上次的選擇。"""
     providers = list(PROVIDERS)
-    default_idx = next((i for i, p in enumerate(providers) if "gemini" in p.lower()), 0)
+    ensure_option(prefix + "provider", providers,
+                  next((i for i, p in enumerate(providers) if "gemini" in p.lower()), 0))
     c1, c2, c3 = st.columns([1.2, 1.8, 1])
-    provider = c1.selectbox("AI 服務", providers, index=default_idx, key=prefix + "provider")
+    provider = c1.selectbox("AI 服務", providers, key=prefix + "provider")
     cfg = PROVIDERS[provider]
     options = st.session_state.get(f"{prefix}models_{provider}") or cfg["models"]
-    choice = c2.selectbox("模型", list(options) + ["自訂…"], key=f"{prefix}model_sel_{provider}")
+    model_opts = list(options) + ["自訂…"]
+    ensure_option(f"{prefix}model_sel_{provider}", model_opts)   # 按「列出可用模型」後選項會變
+    choice = c2.selectbox("模型", model_opts, key=f"{prefix}model_sel_{provider}")
     model = choice
     if choice == "自訂…":
         model = c2.text_input("自訂模型 ID", key=f"{prefix}model_custom_{provider}", placeholder="貼上模型 ID")
@@ -43,6 +49,7 @@ def model_picker(prefix: str) -> tuple[str, str]:
                 st.session_state[f"{prefix}models_{provider}"] = list_models(provider)
             st.rerun()
         except Exception as e:
+            log.exception("查詢可用模型失敗")
             st.error(f"查詢失敗：{explain_error(provider, e)}")
     if has_key(provider):
         st.caption(f"✅ 已偵測到 {provider} 的 API Key")
@@ -100,6 +107,7 @@ def topic_panel(df: pd.DataFrame, *, prefix: str, ask: Ask, provider: str, model
                 st.session_state[key] = {"data_key": data_key, "videos": v, "topics": used, "metric": metric,
                                          "summary": summarize_topics(v, labels, metric, channel_total)}
             except Exception as e:
+                log.exception("議題分析失敗")
                 st.error(f"議題分析失敗：{explain_error(provider, e)}")
             finally:
                 bar.empty()
@@ -110,7 +118,7 @@ def topic_panel(df: pd.DataFrame, *, prefix: str, ask: Ask, provider: str, model
         vt, m = tp["videos"], tp["metric"]
         st.caption("本次使用的議題：" + "、".join(tp["topics"]) +
                    f"（涵蓋 {len(vt):,} 支影片，占全部影片 {len(vt) / len(df):.0%}）")
-        st.dataframe(display(tp["summary"]), hide_index=True, use_container_width=True)
+        st.dataframe(display(tp["summary"]), hide_index=True, width="stretch")
         st.bar_chart(tp["summary"].set_index("議題")[m])
         if show_gap and channel_total:
             gap = channel_total - float(vt[m].sum())
@@ -119,7 +127,7 @@ def topic_panel(df: pd.DataFrame, *, prefix: str, ask: Ask, provider: str, model
         pick = st.selectbox("查看某議題的影片（檢查分類是否合理）", tp["summary"]["議題"].tolist(), key=prefix + "topic_pick")
         cols = [c for c in video_cols if c in vt.columns]
         st.dataframe(display(vt[vt["topic"] == pick].sort_values(m, ascending=False)[cols]),
-                     hide_index=True, use_container_width=True)
+                     hide_index=True, width="stretch")
         st.caption("分析結果已加入下方對話的資料中。")
         return tp
 
@@ -174,5 +182,6 @@ def chat_panel(*, prefix: str, ask: Ask, provider: str, model: str, context: Cal
         history.append({"role": "assistant", "content": answer, "by": f"{provider}｜{model}"})
         st.rerun()
     except Exception as e:
+        log.exception("AI 對話失敗")
         st.error(f"分析失敗：{explain_error(provider, e)}")
         st.caption(f"你剛才的 prompt：{question[:200]}")

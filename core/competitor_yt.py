@@ -26,6 +26,9 @@ from urllib.parse import unquote
 import pandas as pd
 
 from core.config import COMPETITOR_DB, COMPETITOR_POOL_FILE, OWN_CHANNELS_FILE, get_secret
+from core.log import get_logger
+
+log = get_logger(__name__)
 
 DB_PATH = COMPETITOR_DB
 POOL_SEED = COMPETITOR_POOL_FILE   # {分類: [頻道名稱, ...]}（順序＝項次）
@@ -284,6 +287,8 @@ def resolve_pool(limit: int = 40, overrides: dict | None = None, progress=None) 
             con.execute("UPDATE pool SET channel_id=?, matched_title=?, status=? WHERE category=? AND name=?",
                         (cid, title, status, cat, name))
             stats[{OWN: "own", RESOLVED: "resolved", CHECK: "check"}[status]] += 1
+    log.info("解析頻道｜已解析 %d｜需確認 %d｜自家 %d｜找不到 %d｜約 %d units%s", stats["resolved"], stats["check"],
+             stats["own"], stats["notfound"], stats["units"], f"｜中止：{stats['stopped']}" if stats["stopped"] else "")
     return stats
 
 
@@ -488,6 +493,7 @@ def take_snapshot(days_back: int = 35, channel_ids: list[str] | None = None, pro
         if not is_quota_error(e):
             raise
         stopped = api_error(e)   # 額度用完：本次不存快照，請隔天再做或縮小範圍
+        log.warning("快照中止（額度用完）｜%d 個頻道｜%s", len(chans), stopped)
         return {"date": today.isoformat(), "channels": len(chans), "new_videos": 0, "updated": 0, "stopped": stopped, "empty": []}
 
     fresh = [d for d in details if d["id"] in new_ids]
@@ -508,6 +514,8 @@ def take_snapshot(days_back: int = 35, channel_ids: list[str] | None = None, pro
                         [(today.isoformat(), cid, v[0], v[1]) for cid, v in ch_views.items()])
     got = {d["channel_id"] for d in details}
     empty = [f"{t}（https://www.youtube.com/channel/{cid}）" for cid, t, _ in chans if cid not in got]   # 這次一支影片都沒抓到的頻道
+    log.info("快照完成｜%s｜%d 個頻道｜新增 %d 支｜更新 %d 支｜%d 個頻道沒抓到影片",
+             today.isoformat(), len(chans), len(fresh), len(details), len(empty))
     return {"date": today.isoformat(), "channels": len(chans), "new_videos": len(fresh),
             "updated": len(details), "stopped": stopped, "empty": empty}
 

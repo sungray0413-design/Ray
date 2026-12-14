@@ -1,0 +1,16 @@
+# Streamlit 畫面設定（這個檔案會進版控；金鑰放在 secrets.toml，不會進版控）
+[theme]
+base = "light"
+primaryColor = "#D33F49"          # 按鈕、選取狀態的主色
+backgroundColor = "#FFFFFF"
+secondaryBackgroundColor = "#F4F6FA"   # 側欄、輸入框底色
+textColor = "#1F2430"
+
+[client]
+toolbarMode = "minimal"           # 右上角選單只留必要項目
+
+[server]
+runOnSave = false
+
+[browser]
+gatherUsageStats = false          # 不回傳使用統計給 Streamlit

@@ -158,4 +158,4 @@ def auto_classify(videos: pd.DataFrame, ask, cache: dict, metric: str = "views",
                 series = series.copy()
                 series.loc[sub_series.index] = sub_series
                 topics = topics + extra
-    return series, topics
+    return series, topics

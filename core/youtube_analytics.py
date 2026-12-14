@@ -21,6 +21,9 @@ from google_auth_oauthlib.flow import InstalledAppFlow
 from googleapiclient.discovery import build
 
 from core.config import CLIENT_SECRET_FILE, CONTENT_OWNER_NAME, OWN_CHANNELS_FILE, TOKEN_FILE
+from core.log import get_logger
+
+log = get_logger(__name__)
 
 CLIENT_SECRET = CLIENT_SECRET_FILE
 SCOPES = [
@@ -572,6 +575,8 @@ def fetch_dataset(channel_name: str, start: date, end: date, metrics: list[str],
         front = [c for c in ("title", "channelTitle", "published", "video", "tags") if c in df.columns]
         df = df[front + [c for c in df.columns if c not in front]]
 
+    log.info("YouTube 下載｜%s｜%s ~ %s｜指標 %s｜追溯 %d 天｜%d 支影片", ctx["title"], start, end,
+             ",".join(metrics), lookback_days, len(df))
     return {"df": df, "channel_title": ctx["title"], "mode": ctx["mode"], "notes": notes,
             "sort_metric": sort_metric, "metrics": metrics, "report_type": "video",
             "start": start, "end": end, "channel_totals": channel_totals, "content_types": None,

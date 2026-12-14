@@ -55,3 +55,6 @@ def get_secret(name: str, default: str = "") -> str:
 # ---------- 公司 / 內容擁有者 ----------
 # YT Studio 裡內容擁有者（CMS）的顯示名稱。要改名稱，在 secrets.toml 加 CONTENT_OWNER_NAME = "..." 即可。
 CONTENT_OWNER_NAME = get_secret("CONTENT_OWNER_NAME", "CtiTV Inc.")
+
+# ---------- 紀錄檔 ----------
+LOG_DIR = ROOT / "logs"   # 每天的操作與錯誤紀錄（logs/app.log，超過 2 MB 自動換新檔，保留 5 份）

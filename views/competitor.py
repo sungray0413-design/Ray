@@ -1,23 +1,39 @@
-"""competitor_tab.py（放在專案根目錄，與 app.py 同層）
+"""views/competitor.py：🥊 競頻分析（YouTube 公開數據）
 
-競頻分析分頁：和「YouTube 分析」分頁同樣的流程（選頻道／分類 → 日期區間 → 排名 → AI 議題／摘要／對話），
+和「YouTube 分析」同樣的流程（左側欄選頻道／分類 → 日期區間 → 下載 → 排名 → AI 議題／摘要／對話），
 差別是：資料來源是 YouTube「公開數據」＋自己累積的快照，頻道是「不在你自己頻道清單裡」的所有對手。
 """
 import re
+import time
 from datetime import date, timedelta
 
 import pandas as pd
 import streamlit as st
 
 from components.ai import chat_panel, model_picker, topic_panel
+from components.state import ensure_option, init_state
 from core import competitor_yt as cy
 from core.llm import ask_llm
+from core.log import get_logger
 from core.yt_topics import topic_top_videos_text
 
-K = "cp_"   # session_state / widget key 前綴，避免和 YouTube 分析分頁的元件撞名
+log = get_logger("competitor")
+K = "cp_"   # 這一頁元件 key 的前綴，避免和 YouTube 分析頁撞名
 LABELS = {"views": "觀看次數"}
 VIDEO_LABELS = {"title": "標題", "format": "格式", "published": "發布時間", "views": "觀看"}
 CACHE_TTL = 300   # 秒；排程腳本（competitor_snapshot.py）在背景更新資料庫時，最晚 5 分鐘後畫面就會看到
+
+_today = date.today()
+_last_end = _today.replace(day=1) - timedelta(days=1)
+init_state({
+    K + "inc_own": False,
+    K + "range": (_last_end.replace(day=1), _last_end),   # 預設：上個月整月
+    K + "lookback": 60,
+    K + "after_days": 8,
+    K + "cmp": True,
+    K + "resolve_n": 40,
+    K + "n_top": 5,
+}, keep_prefixes=(K + "scope", K + "provider", K + "model_"))
 
 
 # ---------------------------------------------------------------- 快取的資料庫讀取
@@ -81,6 +97,7 @@ def _pool_panel():
                     st.success(f"已匯入 {r['added']} 個：自動比對為自家頻道 {r['own']} 個（不列入競頻），待解析 {r['pending']} 個。")
                     st.rerun()
                 except Exception as e:
+                    log.exception("匯入預設清單失敗")
                     st.error(f"匯入失敗（找不到 config/competitor_pool.json？）：{e}")
         else:
             c = st.columns(5)
@@ -93,11 +110,11 @@ def _pool_panel():
                 st.markdown("**尚未確定的頻道**（想精準又省額度：在最右欄貼上該頻道的網址或 @帳號，再按「套用」）")
                 todo["網址或@帳號（選填）"] = ""
                 edited = st.data_editor(
-                    todo, hide_index=True, use_container_width=True, key=K + "pool_editor",
+                    todo, hide_index=True, width="stretch", key=K + "pool_editor",
                     disabled=[c for c in todo.columns if c != "網址或@帳號（選填）"])
                 overrides = {(r["分類"], r["頻道名稱"]): r["網址或@帳號（選填）"]
                              for _, r in edited.iterrows() if str(r["網址或@帳號（選填）"]).strip()}
-                limit = int(st.number_input("每次最多用名稱搜尋幾個", 1, 100, 40, key=K + "resolve_n",
+                limit = int(st.number_input("每次最多用名稱搜尋幾個", min_value=1, max_value=100, key=K + "resolve_n",
                                             help="用名稱搜尋每個要 100 units，每日免費額度 10,000；40 個約 4,000。"))
                 b1, b2 = st.columns(2)
                 run_pending = b1.button(f"🔎 搜尋待解析頻道（約 {min(limit, pending) * 101:,} units）",
@@ -105,19 +122,22 @@ def _pool_panel():
                 run_over = b2.button(f"✅ 套用上表填的網址／帳號（{len(overrides)} 個）", key=K + "override_btn",
                                      disabled=not overrides)
                 if run_pending or run_over:
-                    bar = st.progress(0.0, text="開始…")
-                    try:
-                        r = cy.resolve_pool(limit if run_pending else 0, overrides,
-                                            lambda d, t, label: bar.progress(d / t if t else 1.0, text=f"{label} {d}/{t}"))
-                        st.success(f"完成：已解析 {r['resolved']}、需確認 {r['check']}、自家 {r['own']}、"
-                                   f"找不到 {r['notfound']}；約用了 {r['units']:,} units。")
-                        if r["stopped"]:
-                            st.warning(r["stopped"])
-                    except Exception as e:
-                        st.error(f"解析失敗：{cy.api_error(e)}")
-                    finally:
-                        bar.empty()
-                        _refresh()   # 就算中途出錯，已解析的部分也已寫入資料庫
+                    with st.status("正在解析頻道…", expanded=True) as status:
+                        bar = st.progress(0.0, text="開始…")
+                        try:
+                            r = cy.resolve_pool(limit if run_pending else 0, overrides,
+                                                lambda d, t, label: bar.progress(d / t if t else 1.0, text=f"{label} {d}/{t}"))
+                            status.update(label="解析完成", state="complete", expanded=False)
+                            st.success(f"完成：已解析 {r['resolved']}、需確認 {r['check']}、自家 {r['own']}、"
+                                       f"找不到 {r['notfound']}；約用了 {r['units']:,} units。")
+                            if r["stopped"]:
+                                st.warning(r["stopped"])
+                        except Exception as e:
+                            log.exception("解析頻道失敗")
+                            status.update(label="解析失敗", state="error", expanded=True)
+                            st.error(f"解析失敗：{cy.api_error(e)}")
+                        finally:
+                            _refresh()   # 就算中途出錯，已解析的部分也已寫入資料庫
             else:
                 st.success("清單裡的頻道都已確定。")
 
@@ -132,7 +152,7 @@ def _pool_panel():
                     st.rerun()
 
             with st.expander("完整清單"):
-                st.dataframe(pool.drop(columns=["channel_id"]), hide_index=True, use_container_width=True)
+                st.dataframe(pool.drop(columns=["channel_id"]), hide_index=True, width="stretch")
 
         st.markdown("**手動加入其他頻道**（每行一個網址、@帳號或頻道 ID；歸類為「未分類」）")
         text = st.text_area("頻道", height=90, key=K + "add", label_visibility="collapsed",
@@ -146,8 +166,9 @@ def _pool_panel():
                     with st.spinner("查詢頻道中…"):
                         added = cy.register_channels(lines)
                     _refresh()
-                    st.dataframe(added, hide_index=True, use_container_width=True)
+                    st.dataframe(added, hide_index=True, width="stretch")
                 except Exception as e:
+                    log.exception("手動加入頻道失敗")
                     st.error(f"加入失敗：{cy.api_error(e)}")
 
 
@@ -164,12 +185,108 @@ def _scope_picker(meta: pd.DataFrame):
         # 清單名稱和 YouTube 上的頻道名不同時兩個都列出，用哪個名字都搜得到
         extra = f"（{r.title}）" if r.title and not norm_eq(r.title, r.name) else ""
         opts[f"{r.category}｜{r.name}{extra}"] = meta[meta["channel_id"] == r.channel_id]
-    label = st.selectbox(f"頻道／分類（追蹤中 {len(meta)} 個頻道；可輸入文字搜尋）", list(opts), key=K + "scope")
+    ensure_option(K + "scope", list(opts))
+    label = st.selectbox(f"頻道／分類（追蹤 {len(meta)} 個，可打字搜尋）", list(opts), key=K + "scope")
     return label, opts[label]
 
 
-def render_competitor_tab():
-    st.subheader("🥊 競頻分析（YouTube 公開數據）")
+def _sidebar(meta_all: pd.DataFrame) -> dict | None:
+    """左側欄的篩選條件；沒有追蹤中的頻道時回傳 None。"""
+    with st.sidebar:
+        st.subheader("🥊 下載條件")
+        include_own = st.checkbox("同時顯示我的頻道（🏠，對照用）", key=K + "inc_own") \
+            if bool(meta_all["is_own"].any()) else False
+        meta = _channel_meta(include_own)
+        if meta.empty:
+            st.info("目前沒有追蹤中的競頻頻道。")
+            return None
+        label, scope = _scope_picker(meta)
+        ids = scope["channel_id"].tolist()
+
+        picked = st.date_input("日期區間", max_value=_today, key=K + "range")
+        st.caption("公開數據只有「觀看次數」，排名依據固定為觀看次數。區間觀看 = 區間末快照 − 區間前快照。")
+        lookback = int(st.number_input("往前追溯幾天內發布的影片", min_value=7, max_value=365, step=7, key=K + "lookback",
+                                       help="這段期間發布的影片，每次下載都會更新觀看數；更早的舊片長尾流量不追蹤（會反映在涵蓋率）。"
+                                            "月報建議 60 天以上，才抓得到上個月發布、這個月還有流量的影片；越久越完整，也越耗時間。"))
+        after_days = int(st.number_input("區間內沒快照時，最多採用結束後幾天內的快照", min_value=8, max_value=60,
+                                         key=K + "after_days",
+                                         help="例如 10 月的區間，若最近一張快照是 11/9（結束後 9 天），要把這裡調到 9 以上才採用。"
+                                              "採用的快照離區間結束越久，會多含越多區間之後的觀看，數字偏高，僅供參考。"))
+        compare = st.checkbox("與上一期比較", key=K + "cmp",
+                              help="整月比上個月；其他區間比緊接在前、同樣長度的區間。")
+
+        dates = _snapshot_dates()
+        est = _estimate_quota(lookback, tuple(ids))
+        st.caption(f"已累積 {len(dates)} 天快照（{dates[0] + ' ~ ' + dates[-1] if dates else '尚無'}）。"
+                   + (f"本次下載預估約 {est:,} units（免費每日 10,000，和其他功能共用）。" if est is not None else
+                      f"第一次下載會掃描 {len(ids)} 個頻道的影片清單，額度視發片量而定；一次做不完會停下來，請改選較小的分類、隔天再做。")
+                   + " 做月報只需每月在月底或次月 1 日按一次「下載數據」；上個月那張快照同時是這個月的起點。")
+
+        fetch = st.button("⬇️ 下載數據", type="primary", key=K + "fetch", width="stretch",
+                          help="先呼叫 YouTube API 更新今天的快照，再依快照計算區間觀看次數。")
+        reuse = st.button("📊 不更新，直接用已存的快照分析", key=K + "reuse", width="stretch")
+    return dict(label=label, scope=scope, ids=ids, picked=picked, lookback=lookback,
+                after_days=after_days, compare=compare, fetch=fetch, reuse=reuse)
+
+
+def _take_snapshot(f: dict) -> None:
+    """呼叫 YouTube API 拍今天的快照。失敗或額度不夠時顯示訊息，仍繼續用已存的快照分析。"""
+    t0 = time.monotonic()
+    with st.status("正在從 YouTube 取得公開數據…", expanded=True) as status:
+        bar = st.progress(0.0)
+        try:
+            res = cy.take_snapshot(f["lookback"], f["ids"], lambda d, t, lb: bar.progress(
+                d / t if t else 1.0, text=f"{lb} {d}/{t}" if t else lb))
+        except Exception as e:
+            log.exception("競頻快照失敗｜%s", f["label"])
+            status.update(label="下載失敗", state="error", expanded=True)
+            st.error(f"取得資料失敗：{cy.api_error(e)}（以下用已存的快照分析。）")
+            return
+        finally:
+            _refresh()
+        if res.get("stopped"):
+            status.update(label="下載未完成", state="error", expanded=True)
+            st.warning(res["stopped"] + "（這次沒有存新快照；以下用已存的快照分析。）")
+            return
+        status.update(label=f"快照完成（{time.monotonic() - t0:.0f} 秒）", state="complete", expanded=False)
+    st.success(f"快照完成：{res['channels']} 個頻道，新增 {res['new_videos']} 支影片，更新 {res['updated']} 支的觀看數。")
+    if res.get("empty"):
+        st.warning("這些頻道這次一支影片都沒抓到（點網址打開看看是不是你要的頻道、有沒有近期影片）：\n\n" +
+                   "\n".join("- " + x for x in res["empty"][:15]) +
+                   "\n\n可能原因：① 在「往前追溯」天數內沒有發布影片（可調大天數）；"
+                   "② 解析到的頻道不對（請到清單檢查「需確認」，用網址覆蓋）；③ 頻道已停更或影片全部設為非公開。")
+
+
+def _analyze(f: dict) -> None:
+    """依已存的快照計算區間數據，存進 session_state。"""
+    start, end = f["picked"]
+    ids, after_days = f["ids"], f["after_days"]
+    try:
+        df, info = cy.compute_range(start, end, ids, after_days)
+        prev_df, prev_ch, notes = None, None, []
+        if f["compare"]:
+            ps, pe = cy.prev_range(start, end)
+            prev_df, pinfo = cy.compute_range(ps, pe, ids)
+            prev_ch = cy.channel_totals(ps, pe, ids, after_days)
+            if pinfo["mode"] == "無資料":
+                prev_df = None
+                notes.append(f"沒有 {ps} ~ {pe} 的快照，無法計算名次變化。")
+            elif pinfo["mode"] != "快照差值":
+                notes.append(f"上一期（{ps} ~ {pe}）{pinfo['mode']}，名次變化僅供參考。")
+        st.session_state[K + "ds"] = {"label": f["label"], "start": start, "end": end, "scope": f["scope"],
+                                      "after_days": after_days, "df": df, "info": info, "prev_df": prev_df,
+                                      "notes": notes, "ch_tot": cy.channel_totals(start, end, ids, after_days),
+                                      "prev_ch_tot": prev_ch}
+        log.info("競頻分析｜%s｜%s ~ %s｜%s｜%d 支影片", f["label"], start, end, info["mode"], len(df))
+    except Exception as e:
+        log.exception("競頻分析失敗｜%s", f["label"])
+        st.error(f"分析失敗：{e}")
+        return
+    for k in (K + "topics", K + "chat"):
+        st.session_state.pop(k, None)
+
+
+def render() -> None:
     st.caption("對象是「不在你自己頻道清單裡」的所有頻道。用 YouTube 公開觀看數＋自己累積的每日快照，"
                "看不到觀看時長、流量來源等後台指標。")
 
@@ -179,94 +296,30 @@ def render_competitor_tab():
         return
 
     _pool_panel()
-    if _channel_meta(True).empty:
+    meta_all = _channel_meta(True)
+    if meta_all.empty:
         n = _pool_counts().get(cy.PENDING, 0)
         st.info(f"還沒有可分析的競頻頻道（待解析 {n} 個）。請展開上方「📚 頻道清單與分類」，"
-                "按「🔎 搜尋待解析頻道」（每次約 40 個）或貼上頻道網址／@帳號，解析完成後這裡才會出現篩選條件。")
+                "按「🔎 搜尋待解析頻道」（每次約 40 個）或貼上頻道網址／@帳號，解析完成後左側才會出現篩選條件。")
         return
 
-    # ---------- 1. 條件（和「YouTube 分析」分頁一樣）----------
-    meta_all = _channel_meta(True)
-    has_own = bool(meta_all["is_own"].any())
-    include_own = st.checkbox("同時顯示我的頻道（🏠，對照用）", value=False, key=K + "inc_own") if has_own else False
-    meta = _channel_meta(include_own)
-    if meta.empty:
-        st.info("目前沒有追蹤中的競頻頻道。")
+    f = _sidebar(meta_all)
+    if f is None:
         return
-    label, scope = _scope_picker(meta)
-    ids = scope["channel_id"].tolist()
-
-    today = date.today()
-    last_end = today.replace(day=1) - timedelta(days=1)
-    picked = st.date_input("選擇日期區間", value=(last_end.replace(day=1), last_end), max_value=today, key=K + "range")
-    st.caption("指標：公開數據只有「觀看次數」（沒有互動觀看次數、觀看時長等後台指標），排名依據固定為觀看次數。"
-               "區間觀看次數 = 區間末快照 − 區間前快照。")
-    lookback = int(st.number_input("往前追溯幾天內發布的影片", 7, 365, 60, step=7, key=K + "lookback",
-                                   help="這段期間發布的影片，每次下載都會更新觀看數；更早的舊片長尾流量不追蹤（會反映在涵蓋率）。"
-                                        "月報建議 60 天以上，才抓得到上個月發布、這個月還有流量的影片；越久越完整，也越耗時間。"))
-    after_days = int(st.number_input("沒有區間內的快照時，最多採用區間結束後幾天內的快照（近似）", 8, 60, 8, key=K + "after_days",
-                                     help="例如 10 月的區間，若最近一張快照是 11/9（結束後 9 天），要把這裡調到 9 以上才採用。"
-                                          "採用的快照離區間結束越久，會多含越多區間之後的觀看，數字偏高，僅供參考。"))
-    compare = st.checkbox("與上一期比較（整月比上個月；其他區間比緊接在前、同樣長度的區間）", value=True, key=K + "cmp")
-
-    dates = _snapshot_dates()
-    est = _estimate_quota(lookback, tuple(ids))
-    st.caption(f"已累積 {len(dates)} 天快照（{dates[0] + ' ~ ' + dates[-1] if dates else '尚無'}）。"
-               + (f"本次下載預估約 {est:,} units（免費每日 10,000，和其他分頁共用）。" if est is not None else
-                  f"第一次下載會掃描 {len(ids)} 個頻道的影片清單，額度視發片量而定；一次做不完會停下來，請改選較小的分類、隔天再做。")
-               + " 做月報只需每月在月底或次月 1 日按一次「下載數據」，不必每天拍；上個月那張快照同時是這個月的起點。")
-
-    # ---------- 2. 下載 ----------
-    b1, b2 = st.columns([1, 2])
-    fetch = b1.button("⬇️ 下載數據", type="primary", key=K + "fetch",
-                      help="先呼叫 YouTube API 更新今天的快照，再依快照計算區間觀看次數。")
-    reuse = b2.button("📊 不更新，直接用已存的快照分析", key=K + "reuse")
-    if fetch or reuse:
-        if not (isinstance(picked, tuple) and len(picked) == 2):
-            st.warning("請選擇完整的起訖日期。")
+    if f["fetch"] or f["reuse"]:
+        if not (isinstance(f["picked"], tuple) and len(f["picked"]) == 2):
+            st.warning("請在左側選擇完整的起訖日期。")
         else:
-            try:
-                if fetch:
-                    bar = st.progress(0.0, text="正在從 YouTube 取得資料…")
-                    try:
-                        res = cy.take_snapshot(lookback, ids, lambda d, t, lb: bar.progress(
-                            d / t if t else 1.0, text=f"{lb} {d}/{t}" if t else lb))
-                    finally:
-                        bar.empty()
-                        _refresh()
-                    if res.get("stopped"):
-                        st.warning(res["stopped"] + "（這次沒有存新快照；以下用已存的快照分析。）")
-                    else:
-                        st.success(f"快照完成：{res['channels']} 個頻道，新增 {res['new_videos']} 支影片，更新 {res['updated']} 支的觀看數。")
-                        if res.get("empty"):
-                            st.warning("這些頻道這次一支影片都沒抓到（點網址打開看看是不是你要的頻道、有沒有近期影片）：\n\n" +
-                                       "\n".join("- " + x for x in res["empty"][:15]) +
-                                       "\n\n可能原因：① 在「往前追溯」天數內沒有發布影片（可調大天數）；"
-                                       "② 解析到的頻道不對（請到清單檢查「需確認」，用網址覆蓋）；③ 頻道已停更或影片全部設為非公開。")
-                start, end = picked
-                df, info = cy.compute_range(start, end, ids, after_days)
-                prev_df, prev_ch, notes = None, None, []
-                if compare:
-                    ps, pe = cy.prev_range(start, end)
-                    prev_df, pinfo = cy.compute_range(ps, pe, ids)
-                    prev_ch = cy.channel_totals(ps, pe, ids, after_days)
-                    if pinfo["mode"] == "無資料":
-                        prev_df = None
-                        notes.append(f"沒有 {ps} ~ {pe} 的快照，無法計算名次變化。")
-                    elif pinfo["mode"] != "快照差值":
-                        notes.append(f"上一期（{ps} ~ {pe}）{pinfo['mode']}，名次變化僅供參考。")
-                st.session_state[K + "ds"] = {"label": label, "start": start, "end": end, "scope": scope,
-                                              "df": df, "info": info, "prev_df": prev_df, "notes": notes,
-                                              "ch_tot": cy.channel_totals(start, end, ids, after_days), "prev_ch_tot": prev_ch}
-                for k in (K + "topics", K + "chat"):
-                    st.session_state.pop(k, None)
-            except Exception as e:
-                st.error(f"取得資料失敗：{cy.api_error(e)}")
+            if f["fetch"]:
+                _take_snapshot(f)
+            _analyze(f)
 
     ds = st.session_state.get(K + "ds")
     if not ds:
+        st.info("👈 在左側選好頻道／分類與日期，按「⬇️ 下載數據」（或用已存的快照）開始。")
         return
     label, start, end, scope = ds["label"], ds["start"], ds["end"], ds["scope"]
+    after_days = ds["after_days"]   # 用「分析當時」的設定，避免左側改了數字但還沒重新分析時說明對不上
     df, info, prev_df = ds["df"], ds["info"], ds["prev_df"]
 
     # ---------- 3. 資料摘要 ----------
@@ -279,7 +332,7 @@ def render_competitor_tab():
         elif later and (date.fromisoformat(later[0]) - end).days > after_days:
             gap = (date.fromisoformat(later[0]) - end).days
             st.warning(f"這個區間內沒有快照；最近一張在區間結束後第 {gap} 天（{later[0]}），超出目前容許的 {after_days} 天。"
-                       f"若要用它近似，請把上方「最多採用區間結束後幾天內的快照」調到 {gap} 以上，再按「📊 不更新，直接用已存的快照分析」。"
+                       f"若要用它近似，請把左側「最多採用結束後幾天內的快照」調到 {gap} 以上，再按「📊 不更新，直接用已存的快照分析」。"
                        "（離區間結束越久，數字越偏高。）")
         else:
             st.warning(f"這個範圍的快照日期是 {', '.join(dts[-5:])}，都不在這個區間可用的範圍內。"
@@ -330,12 +383,12 @@ def render_competitor_tab():
     if len(cats) > 1:
         tabs = st.tabs(["全部"] + cats)
         with tabs[0]:
-            st.dataframe(rank[show_cols], hide_index=True, use_container_width=True)
+            st.dataframe(rank[show_cols], hide_index=True, width="stretch")
         for t, cat in zip(tabs[1:], cats):
             with t:
-                st.dataframe(rank[rank["分類"] == cat][show_cols[1:]], hide_index=True, use_container_width=True)
+                st.dataframe(rank[rank["分類"] == cat][show_cols[1:]], hide_index=True, width="stretch")
     else:
-        st.dataframe(rank[show_cols], hide_index=True, use_container_width=True)
+        st.dataframe(rank[show_cols], hide_index=True, width="stretch")
     st.caption("項次是「分類內」的名次。名次變化：▲ 上升、▼ 下降。")
 
     chart = rank[rank["月觀看"] > 0].sort_values("月觀看", ascending=False).head(20)
@@ -347,7 +400,7 @@ def render_competitor_tab():
     top5 = df.sort_values("views", ascending=False).head(5).assign(頻道=lambda d: d["channel_id"].map(names))
     st.dataframe(top5[["頻道", "title", "format", "published", "views"]].rename(
         columns={"title": "標題", "format": "格式", "published": "發布時間", "views": "觀看"}),
-        hide_index=True, use_container_width=True)
+        hide_index=True, width="stretch")
 
     d1, d2 = st.columns(2)
     safe = re.sub(r'[\\/:*?"<>|｜★\s]+', "_", label).strip("_")
@@ -385,7 +438,7 @@ def render_competitor_tab():
         return text
 
     def report_controls(col) -> dict:
-        return {"n_top": int(col.number_input("摘要：每個分類取前幾名", 1, 20, 5, key=K + "n_top"))}
+        return {"n_top": int(col.number_input("摘要：每個分類取前幾名", min_value=1, max_value=20, key=K + "n_top"))}
 
     chat_panel(prefix=K, ask=ask, provider=provider, model=model, context=context,
                caption="AI 會讀到各頻道排名表（程式精確計算）與各頻道熱門影片標題。",
@@ -395,3 +448,6 @@ def render_competitor_tab():
                report_question=cy.SUMMARY_QUESTION, report_controls=report_controls,
                report_context=lambda n_top: f"區間：{start} ~ {end}（{info['mode']}）\n\n"
                                             + cy.build_summary_text(rank, df, n_top))
+
+
+render()

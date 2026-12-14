@@ -11,7 +11,12 @@ API Key 放在 .streamlit/secrets.toml（或同名環境變數）：
 """
 from __future__ import annotations
 
+import time
+
 from core.config import get_secret
+from core.log import get_logger
+
+log = get_logger(__name__)
 
 SYSTEM_PROMPT = (
     "你是資料分析助理。使用者會提供從 YouTube 後台下載的資料，以及程式已精確計算的加總與統計。"
@@ -69,7 +74,21 @@ def _need(import_fn, provider: str):
 
 # ---------- 呼叫模型 ----------
 def ask_llm(provider: str, model: str, text: str, question: str, system: str = SYSTEM_PROMPT) -> str:
-    """text＝資料與背景，question＝使用者的 prompt。回傳模型的文字回答。"""
+    """text＝資料與背景，question＝使用者的 prompt。回傳模型的文字回答。
+    紀錄檔只記服務、模型、字數與耗時，不記 prompt 和資料內容。"""
+    t0 = time.monotonic()
+    try:
+        answer = _call_llm(provider, model, text, question, system)
+    except Exception:
+        log.exception("AI 呼叫失敗｜%s｜%s｜輸入 %d 字｜%.1f 秒", provider, model, len(text) + len(question),
+                      time.monotonic() - t0)
+        raise
+    log.info("AI 呼叫｜%s｜%s｜輸入 %d 字｜回答 %d 字｜%.1f 秒", provider, model, len(text) + len(question),
+             len(answer), time.monotonic() - t0)
+    return answer
+
+
+def _call_llm(provider: str, model: str, text: str, question: str, system: str) -> str:
     model = (model or "").strip()
     if not model:
         raise ValueError("請先選擇或輸入模型 ID。")
