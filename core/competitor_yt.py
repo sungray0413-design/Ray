@@ -520,6 +520,29 @@ def take_snapshot(days_back: int = 35, channel_ids: list[str] | None = None, pro
             "updated": len(details), "stopped": stopped, "empty": empty}
 
 
+# ---------------------------------------------------------------- 月底自動快照（排程用）
+CATCHUP_DAYS = 7   # 月底那天電腦沒開時，次月 1～7 日補拍（1 日是精確值；2～7 日在分析時屬於「結束後幾天內」的近似）
+
+
+def month_end_window(today: date) -> tuple[date, date] | None:
+    """今天要不要拍「月底快照」，以及哪段日期內的快照算數。
+    當月最後一天 → (今天, 今天)；次月 1～7 日 → (上個月最後一天, 今天)，用來補拍；其他日子 → None（不用拍）。"""
+    if (today + timedelta(days=1)).day == 1:
+        return today, today
+    if today.day <= CATCHUP_DAYS:
+        return today.replace(day=1) - timedelta(days=1), today
+    return None
+
+
+def channels_missing_snapshot(lo: date, hi: date) -> list[str]:
+    """追蹤中、但在 [lo, hi] 期間還沒有頻道快照的頻道 ID（排程只補拍這些，省額度）。"""
+    with _db() as con:
+        tracked = [r[0] for r in con.execute("SELECT channel_id FROM channels WHERE tracked=1 ORDER BY channel_id")]
+        done = {r[0] for r in con.execute("SELECT DISTINCT channel_id FROM channel_stats WHERE snap_date BETWEEN ? AND ?",
+                                          (lo.isoformat(), hi.isoformat()))}
+    return [c for c in tracked if c not in done]
+
+
 # ---------------------------------------------------------------- 區間統計
 def snapshot_dates(channel_ids: list[str] | None = None) -> list[str]:
     """有快照的日期。給 channel_ids 就只看這些頻道（別的頻道的快照不算）。"""

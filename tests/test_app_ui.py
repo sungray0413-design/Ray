@@ -109,3 +109,13 @@ def test_filters_survive_page_switch(app):
     assert at.number_input(key="yt_lookback").value == 90
     at.switch_page("views/competitor.py").run()
     assert at.number_input(key="cp_lookback").value == 120
+
+
+def test_manual_backup_button(app, fake_db):
+    at = app.switch_page("views/competitor.py").run()
+    ok(at)
+    assert any("還沒有備份" in c.value for c in at.sidebar.caption)
+    btn(at, "立即備份").click().run()
+    ok(at)
+    assert len(list((fake_db / "backup").glob("competitor_*.zip"))) == 1
+    assert any("最近備份" in c.value for c in at.sidebar.caption)

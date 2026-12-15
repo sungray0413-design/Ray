@@ -9,6 +9,7 @@ import json
 
 import pytest
 
+from core import backup
 from core import competitor_yt as cy
 
 CHANNELS = [  # (頻道 ID, 名稱, 分類, 分類內順序)
@@ -44,12 +45,15 @@ def fill_fake_snapshots() -> None:
 
 @pytest.fixture
 def temp_db(tmp_path, monkeypatch):
-    """把競頻資料庫、清單、自家頻道登錄簿都換成暫存檔。"""
+    """把競頻資料庫、清單、自家頻道登錄簿、備份資料夾都換成暫存檔。"""
     monkeypatch.setattr(cy, "DB_PATH", tmp_path / "competitor.db")
     monkeypatch.setattr(cy, "POOL_SEED", tmp_path / "competitor_pool.json")
     monkeypatch.setattr(cy, "OWN_CACHE", tmp_path / "yt_channels.json")
     (tmp_path / "yt_channels.json").write_text(json.dumps([], ensure_ascii=False), encoding="utf-8")
     monkeypatch.setattr(cy, "_schema_ready", False)
+    # 備份也指到暫存資料夾，測試絕不會讀寫真正的 data/ 或 backup/
+    monkeypatch.setattr(backup, "COMPETITOR_DB", tmp_path / "competitor.db")
+    monkeypatch.setattr(backup, "backup_dir", lambda: tmp_path / "backup")
     yield tmp_path
     cy._schema_ready = False
 

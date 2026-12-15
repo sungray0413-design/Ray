@@ -58,3 +58,20 @@ CONTENT_OWNER_NAME = get_secret("CONTENT_OWNER_NAME", "CtiTV Inc.")
 
 # ---------- 紀錄檔 ----------
 LOG_DIR = ROOT / "logs"   # 每天的操作與錯誤紀錄（logs/app.log，超過 2 MB 自動換新檔，保留 5 份）
+
+# ---------- 備份 ----------
+# 備份放哪裡：在 secrets.toml 加 BACKUP_DIR = 'G:\我的雲端硬碟\Ray備份'（雲端硬碟或公司 NAS 的資料夾）。
+# 沒設定時放在專案的 backup\ 資料夾：和原檔在同一顆硬碟，硬碟壞了會一起不見，只能防「改壞、誤刪」。
+DEFAULT_BACKUP_DIR = ROOT / "backup"
+
+
+def backup_dir() -> Path:
+    return Path(get_secret("BACKUP_DIR") or DEFAULT_BACKUP_DIR)
+
+
+def backup_keep() -> int:
+    """保留幾份備份（最舊的自動刪除）。secrets.toml 可設 BACKUP_KEEP = "24"。"""
+    try:
+        return max(1, int(get_secret("BACKUP_KEEP", "12")))
+    except ValueError:
+        return 12

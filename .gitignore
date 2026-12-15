@@ -17,3 +17,4 @@ data/
 *.sqlite3
 logs/
 .pytest_cache/
+backup/

@@ -5,13 +5,14 @@
 """
 import re
 import time
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 
 import pandas as pd
 import streamlit as st
 
 from components.ai import chat_panel, model_picker, topic_panel
 from components.state import ensure_option, init_state
+from core import backup
 from core import competitor_yt as cy
 from core.llm import ask_llm
 from core.log import get_logger
@@ -71,6 +72,35 @@ def _channel_subs(channel_ids: tuple) -> pd.Series:
 @st.cache_data(ttl=CACHE_TTL, show_spinner=False)
 def _own_tracked_count() -> int:
     return cy.own_tracked_count()
+
+
+@st.cache_data(ttl=CACHE_TTL, show_spinner=False)
+def _latest_backup() -> str | None:
+    """最近一次備份的時間（給側欄顯示）；備份資料夾連不到時回傳 None。"""
+    try:
+        last = backup.latest_backup()
+    except OSError:
+        return None
+    return datetime.fromtimestamp(last.stat().st_mtime).strftime("%Y-%m-%d %H:%M") if last else None
+
+
+def _backup_panel() -> None:
+    """側欄最下面：資料備份狀態與手動備份按鈕。"""
+    with st.sidebar.expander("🛟 資料備份"):
+        status = st.empty()   # 先佔位置：按了備份之後再填，才會顯示最新的時間
+        st.caption("排程（scheduled_job.bat）會在資料庫有變動時自動備份；換電腦、改壞或誤刪時可以還原。")
+        if st.button("立即備份", key=K + "backup_btn", width="stretch"):
+            try:
+                with st.spinner("備份中…"):
+                    path = backup.backup_db()
+                st.success(f"已備份：{path.name}")
+            except Exception as e:
+                log.exception("手動備份失敗")
+                st.error(f"備份失敗：{e}")
+            finally:
+                _latest_backup.clear()
+        last = _latest_backup()
+        status.caption(f"最近備份：{last}" if last else "⚠️ 還沒有備份")
 
 
 def _refresh() -> None:
@@ -304,6 +334,7 @@ def render() -> None:
         return
 
     f = _sidebar(meta_all)
+    _backup_panel()
     if f is None:
         return
     if f["fetch"] or f["reuse"]:
